@@ -26,7 +26,6 @@ jobs:
         with:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        if: runner.os == 'Linux'
         with:
           enable-cache: true
           cache-dependency-glob: |
@@ -36,7 +35,38 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf qemu-utils qemu-system-x86
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf qemu-utils qemu-system-x86 openssh-client
+          sudo apt-get install -y xvfb xauth dbus-x11 openbox python3-xlib fonts-noto-cjk python3-pyatspi python3-pil at-spi2-core
+      - name: Windows TCG and image tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install qemu --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The runner's ANSI code page loses non-Latin arguments in narrow-main
+          # QEMU builds. Opt only disposable test copies into UTF-8.
+          $bin = Join-Path $env:RUNNER_TEMP "qemu"
+          Copy-Item -LiteralPath (Join-Path $env:ProgramFiles "qemu") -Destination $bin -Recurse
+          $mt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\mt.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          $manifest = Join-Path $env:RUNNER_TEMP "qemu-utf8.manifest"
+          @'
+          <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+            <assemblyIdentity type="win32" name="CI.Qemu" version="1.0.0.0"/>
+            <application xmlns="urn:schemas-microsoft-com:asm.v3">
+              <windowsSettings>
+                <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+              </windowsSettings>
+            </application>
+          </assembly>
+          '@ | Set-Content -Encoding utf8 -LiteralPath $manifest
+          foreach ($tool in "qemu-system-x86_64.exe", "qemu-img.exe") {
+            $exe = Join-Path $bin $tool
+            & $mt.FullName -nologo -manifest $manifest "-outputresource:$exe;#1"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $exe --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin
       - run: rustup component add rustfmt clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -49,14 +79,36 @@ jobs:
       - run: npm run build
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: Exercise independent TCG guests
+        env:
+          QEMU_PROFILE_JOB_LIFETIME: inherit
+        run: cargo test --locked --test catalog -- --ignored
+      - name: Remove host paths from release diagnostics
+        shell: python {0}
+        run: |
+          import os
+          from pathlib import Path
+          home = Path.home()
+          paths = dict.fromkeys((str(home), home.as_posix()))
+          flags = ' '.join(f'--remap-path-prefix={path}=/build' for path in paths)
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf8') as env:
+              print(f'RUSTFLAGS={flags}', file=env)
       - run: cargo build --locked --release -p qemu-profile
       - run: npm run bundle
       - run: python scripts/package.py
-      - name: Verify independent TCG guests and stdio transport
+      - name: Exercise the extracted release with only QEMU on PATH
+        run: python tests/native.py --archive artifacts --shutdown-timeout
+      - name: Verify the Linux desktop in an isolated display
         if: runner.os == 'Linux'
         run: |
-          cargo test --locked --test catalog -- --ignored
-          uv run --script tests/compatibility.py --bin target/release
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1400x1000x24" sh -c '
+            openbox >/dev/null 2>&1 &
+            /usr/bin/python3 tests/linux_desktop.py --archive artifacts
+          '
+      - name: Verify launcher compatibility and stdio transport
+        env:
+          QEMU_PROFILE_JOB_LIFETIME: inherit
+        run: uv run --script tests/compatibility.py --bin target/release
       - uses: actions/upload-artifact@v7
         with:
           name: qemu-profile-${{ runner.os }}

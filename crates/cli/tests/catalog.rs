@@ -22,7 +22,10 @@ impl Lab {
         Self { dir, c }
     }
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_qemu-profile"))
+        // A cross-compiled test can run on a target host with no source checkout.
+        let binary = std::env::var_os("QEMU_PROFILE_TEST_BINARY")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_qemu-profile").into());
+        Command::new(binary)
             .env("QEMU_PROFILE_HOME", &self.c.root)
             .env("QEMU_GUESTS_REGISTRY_DIR", &self.c.registry)
             .env("QEMU_ALPINE_BASE_DIR", &self.c.alpine)
@@ -91,6 +94,16 @@ fn alpine_import_rejects_shell_expansion_and_unknown_controls() {
         assert!(!lab.run(&["import", "bad.profile"]).status.success());
         assert!(!lab.c.root.join("profiles").exists());
     }
+}
+
+#[test]
+fn alpine_id_survives_reopening_an_aliased_base() {
+    let mut lab = Lab::new();
+    fs::create_dir_all(lab.c.alpine.join("alias")).unwrap();
+    lab.c.alpine = lab.c.alpine.join("alias").join("..");
+    let draft = lab.c.draft("alpine", "containers").unwrap();
+    let id = lab.c.save(draft, None).unwrap();
+    assert_eq!(lab.ok(&["status", "containers"])["id"], id);
 }
 
 #[test]

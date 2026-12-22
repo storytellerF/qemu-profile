@@ -1,11 +1,32 @@
 //! Local VM catalog. File locks serialize writers across CLI and desktop processes.
 //! A profile is data. Only an explicit lifecycle command may execute a runtime.
+mod alpine;
 mod catalog;
+mod clone;
+pub use clone::CloneMode;
 mod compat;
+mod endpoint;
+mod failure;
+pub use failure::Failure;
+mod hardware;
+mod installation;
+mod lease;
+mod plan;
+pub use plan::{Kind, Plan};
 mod lifecycle;
+mod machine;
 mod native;
+mod recovery;
+mod registry;
+pub use lease::OwnerState;
+pub use machine::Occupancy;
+mod platform;
 mod profile;
 mod qmp;
+mod services;
+mod storage;
+mod work;
+pub use services::Service;
 
 pub use catalog::{Catalog, Dashboard, Live, Machine, Phase};
 pub use lifecycle::{Action, Request};
@@ -56,19 +77,65 @@ fn publish(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     } else {
         file.persist_noclobber(path)?;
     }
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
     Ok(())
 }
 
-fn lock(path: &Path) -> Result<File> {
-    let file = File::options()
+struct FileLock(File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // On Linux flock follows the open file description. An unrelated
+        // concurrent fork can retain a copy until exec, even with CLOEXEC.
+        // End exclusion here. Closing the file still covers process exit.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(path: &Path) -> Result<FileLock> {
+    let mut options = File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && !platform::redirected(&meta),
+        "Invalid guard file"
+    );
     file.try_lock()
         .context("Operation in progress. Try again after it finishes")?;
-    Ok(file)
+    Ok(FileLock(file))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn lock_lifetime_ends_before_concurrent_process_exec() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("gate");
+    let held = lock(&path).unwrap();
+    // A concurrent fork has the same open file description until exec.
+    let inherited = held.0.try_clone().unwrap();
+    assert!(lock(&path).is_err());
+    drop(held);
+    let next = lock(&path).unwrap();
+    drop(inherited);
+    assert!(lock(&path).is_err());
+    drop(next);
+    assert!(lock(&path).is_ok());
 }
 
 fn command(executable: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -98,6 +165,7 @@ pub struct Host {
     pub python: bool,
     pub bash: bool,
     pub runtime: bool,
+    pub compatibility_for: [&'static str; 4],
     pub accelerators: Vec<String>,
     pub home: PathBuf,
 }
@@ -142,6 +210,19 @@ pub fn bash() -> PathBuf {
     "bash".into()
 }
 
+fn installed(name: impl AsRef<std::ffi::OsStr>) -> bool {
+    let path = Path::new(&name);
+    let matches = |p: &Path| {
+        p.is_file()
+            || (cfg!(windows) && p.extension().is_none() && p.with_extension("exe").is_file())
+    };
+    if path.components().count() > 1 {
+        return matches(path);
+    }
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .any(|p| matches(&p.join(path)))
+}
+
 impl Catalog {
     pub fn doctor(&self) -> Host {
         let mut system = sysinfo::System::new();
@@ -174,8 +255,14 @@ impl Catalog {
             qemu: result.is_ok_and(|o| o.status.success()),
             accelerators,
             image_tool: available(command("qemu-img")),
-            python: available(command(python())),
-            bash: available(command(bash())),
+            python: installed(python()),
+            bash: installed(bash()),
+            compatibility_for: [
+                "install/resume",
+                "Alpine Docker",
+                "macOS / VirGL / custom",
+                "MCP / guest",
+            ],
             runtime: runtime_dir().is_ok(),
             home: self.root.clone(),
         }

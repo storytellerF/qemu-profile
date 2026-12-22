@@ -18,6 +18,7 @@ import {
   otherBackend,
   portStatus,
   primary,
+  serviceText,
   unsafeState,
   type Library,
 } from "./host";
@@ -48,7 +49,8 @@ function Endpoint({
   const port = docker ? m.servicePort : m.sshPort;
   const ready = docker ? m.serviceReady : m.sshReady;
   const address = port ? backendAddress(port, docker && !compact) : null;
-  const status = portStatus(ready, docker);
+  const probe = docker ? m.serviceStatus : m.sshStatus;
+  const status = probe ? serviceText[probe] : portStatus(ready, docker);
   return (
     <div className={compact ? "endpoint compact" : "endpoint"}>
       {!compact &&
@@ -186,7 +188,7 @@ export function BackendConnections({ host, m }: { host: Library; m: Machine }) {
       )}
       <p className="backend-note">
         {m.managed
-          ? "Docker API 状态仅表示本机端口是否可连接。SSH 状态根据服务响应判断。"
+          ? "Docker API 通过 /_ping 检查健康状态。SSH 仅检查协议横幅。"
           : "导入原 .profile 后可确认连接地址、端口池和映射规则。"}
       </p>
     </div>

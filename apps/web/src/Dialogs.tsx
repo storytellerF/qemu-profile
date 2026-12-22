@@ -28,27 +28,32 @@ export function Dialogs({
   const ref = useRef<HTMLDialogElement>(null);
   const working = state.working;
   const saving = working === "保存配置";
+  const clone = modal.kind === "clone" ? modal : null;
   useEffect(() => {
     const node = ref.current!;
     node.showModal();
     return () => node.close();
   }, []);
   const title =
-    modal.kind === "choose"
-      ? "选择预设"
-      : modal.kind === "editor"
-        ? modal.value.review
-          ? "确认配置"
-          : modal.value.source
-        : modal.kind === "confirm"
-          ? actions[modal.action] + " " + modal.machine.name
-          : modal.title + " · QEMU 日志";
+    modal.kind === "clone"
+      ? "克隆 · " + modal.machine.name
+      : modal.kind === "report"
+        ? modal.title
+        : modal.kind === "choose"
+          ? "选择预设"
+          : modal.kind === "editor"
+            ? modal.value.review
+              ? "确认配置"
+              : modal.value.source
+            : modal.kind === "confirm"
+              ? actions[modal.action] + " " + modal.machine.name
+              : modal.title + " · QEMU 日志";
   const confirm = modal.kind === "confirm" && modal;
   const blocker = confirm && otherBackend(state, confirm.machine);
   return (
     <dialog
       aria-labelledby="title"
-      className={confirm ? "compact" : ""}
+      className={confirm || clone ? "compact" : ""}
       ref={ref}
       onCancel={(e) => {
         e.preventDefault();
@@ -75,6 +80,68 @@ export function Dialogs({
       {modal.kind === "editor" && (
         <EditorPage host={host} state={state} e={modal.value} />
       )}
+      {modal.kind === "report" && <pre className="log">{modal.text}</pre>}
+      {clone && (
+        <div className="dialog-body clone-dialog">
+          {clone.machine.engine === "disk" ? (
+            <>
+              <label>
+                新虚拟机名称
+                <input
+                  value={clone.options.target}
+                  onChange={(e) =>
+                    host.cloneOptions({ target: e.target.value })
+                  }
+                />
+              </label>
+              <label>
+                磁盘模式
+                <select
+                  value={clone.options.mode}
+                  onChange={(e) =>
+                    host.cloneOptions({
+                      mode: e.target.value === "linked" ? "linked" : "full",
+                    })
+                  }
+                >
+                  <option value="full">完整复制 · 独立 QCOW2</option>
+                  <option value="linked">增量克隆 · 共享原始底盘</option>
+                </select>
+              </label>
+              <p>
+                仅复制已停止的磁盘。客户机内部的账户和数据将保留，联网使用前请重置系统身份。增量克隆需要保持原始底盘不变。
+              </p>
+            </>
+          ) : (
+            <>
+              <p>
+                将为当前配置创建新磁盘。仅选择已审核、清除旧身份和用户数据的只读模板，首次启动时再验收。
+              </p>
+              <button
+                className="btn"
+                onClick={() => void host.cloneFile("template")}
+              >
+                <FolderOpen size={15} />
+                选择模板目录
+              </button>
+              <small>{clone.options.template}</small>
+              {clone.machine.os === "windows" && (
+                <>
+                  <button
+                    className="btn"
+                    onClick={() => void host.cloneFile("adapter")}
+                  >
+                    <FolderOpen size={15} />
+                    选择可信离线初始化程序
+                  </button>
+                  <small>{clone.options.adapter}</small>
+                  <p>确认后将在宿主机执行此程序。</p>
+                </>
+              )}
+            </>
+          )}
+        </div>
+      )}
       {modal.kind === "log" && (
         <pre className="log">{modal.text || "暂无日志。"}</pre>
       )}
@@ -96,11 +163,15 @@ export function Dialogs({
                     "将创建磁盘并进行安装。请确认镜像、校验值与初始化脚本可信。此过程可能需要较长时间。",
                   stop: "将请求客户机正常关机。请先保存工作。",
                   restart: "将先正常关机，确认进程退出后再启动。",
+                  recover:
+                    "会检查进程、端口、磁盘交接和租约。仅回收已退出的实例记录与已确认结束的任务，保留待取回的报告。不会强制关机。",
                   quit: "将立即结束虚拟机，未保存的更改可能丢失。仅在正常关机无效时使用。",
                 }[confirm.action]}
           </p>
           {confirm.machine.engine === "work" &&
-            ["install", "start"].includes(confirm.action) && (
+            (confirm.action === "install" ||
+              (!confirm.machine.nativeLifecycle &&
+                confirm.action === "start")) && (
               <div className="requirements">
                 <button
                   className="btn"
@@ -120,6 +191,26 @@ export function Dialogs({
       )}
       {state.error && (
         <Notice text={state.error} close={() => host.clearError()} />
+      )}
+      {clone && (
+        <footer>
+          <button className="btn" onClick={() => host.dismiss()}>
+            取消
+          </button>
+          <button
+            className="btn primary"
+            onClick={() => void host.submitClone()}
+            disabled={
+              !!working ||
+              (clone.machine.engine === "disk"
+                ? !clone.options.target.trim()
+                : !clone.options.template ||
+                  (clone.machine.os === "windows" && !clone.options.adapter))
+            }
+          >
+            确认克隆
+          </button>
+        </footer>
       )}
       {confirm && (
         <footer>

@@ -104,6 +104,7 @@ function display(machines: Machine[]) {
     environment: async () => [null, []],
     report: async () => ({ machines, warnings: [] }),
     screen: vi.fn(),
+    health: vi.fn(),
     execute: vi.fn(),
     copyAddress: vi.fn().mockResolvedValue(undefined),
   };
@@ -162,6 +163,16 @@ it("shows Docker and SSH separately, copies configured addresses and warns befor
   expect(api.execute).not.toHaveBeenCalled();
 });
 
+it("distinguishes Docker protocol failure from an SSH banner", async () => {
+  const { user } = display([
+    { ...backend, serviceStatus: "unhealthy", sshStatus: "protocol" },
+  ]);
+  await user.click(await screen.findByRole("button", { name: "管理后端" }));
+  expect(screen.getByText("异常")).toBeTruthy();
+  expect(screen.getByText("已收到协议横幅")).toBeTruthy();
+  expect(screen.getByText(/\/_ping/)).toBeTruthy();
+});
+
 it("keeps discovered backends read-only and respects their exclusive runtime even when filtered out", async () => {
   const readonly = { ...backend, managed: false, alpineNetwork: undefined };
   const standby = {
@@ -187,4 +198,88 @@ it("keeps discovered backends read-only and respects their exclusive runtime eve
     screen.getByRole("button", { name: "启动" }).hasAttribute("disabled"),
   ).toBe(true);
   expect(api.execute).not.toHaveBeenCalled();
+});
+
+const nativeGuest: Machine = {
+  ...backend,
+  id: "work",
+  name: "sample",
+  engine: "work",
+  os: "windows",
+  nativeLifecycle: true,
+  state: "ready",
+  sshStatus: "protocol",
+  serviceStatus: "unhealthy",
+  qmpReady: true,
+  occupancy: "idle",
+  alpineNetwork: undefined,
+};
+
+it("keeps service failures separate from VM and lease state", async () => {
+  const { user, api, host } = display([
+    { ...nativeGuest, busy: true, occupancy: "leased" },
+  ]);
+  await user.click(await screen.findByRole("button", { name: "查看 sample" }));
+  expect(screen.getByText("使用中")).toBeTruthy();
+  expect(screen.getByText(/已收到协议横幅/)).toBeTruthy();
+  expect(screen.getByText(/· 异常/)).toBeTruthy();
+  for (const name of ["关机", "强制退出", "重启", "核验服务"]) {
+    expect(screen.getByRole("button", { name }).hasAttribute("disabled")).toBe(
+      true,
+    );
+  }
+  expect(api.execute).not.toHaveBeenCalled();
+  host.close();
+});
+
+it("requires confirmation with the selected generation for native force quit", async () => {
+  const { user, api, host } = display([nativeGuest]);
+  await user.click(await screen.findByRole("button", { name: "查看 sample" }));
+  await user.click(screen.getByRole("button", { name: "强制退出" }));
+  expect(screen.getByText(/未保存的更改可能丢失/)).toBeTruthy();
+  expect(api.execute).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "确认强制退出" }));
+  expect(api.execute).toHaveBeenCalledExactlyOnceWith(
+    nativeGuest,
+    "quit",
+    null,
+  );
+  host.close();
+});
+
+it("offers recovery for a retained lease without enabling shutdown", async () => {
+  const vm = { ...nativeGuest, testOwner: "owner-exited", busy: true };
+  const { user, api, host } = display([vm]);
+  await user.click(await screen.findByRole("button", { name: "查看 sample" }));
+  expect(
+    screen.getByRole("button", { name: "关机" }).hasAttribute("disabled"),
+  ).toBe(true);
+  await user.click(screen.getByRole("button", { name: "恢复" }));
+  await user.click(screen.getByRole("button", { name: "确认恢复" }));
+  expect(api.execute).toHaveBeenCalledExactlyOnceWith(vm, "recover", null);
+  host.close();
+});
+
+it("keeps a timestamped guest health result separate from the local Appium port", async () => {
+  const { user, api, host } = display([nativeGuest]);
+  api.health.mockResolvedValue({
+    ...nativeGuest,
+    sshStatus: "ready",
+    serviceStatus: "ready",
+  });
+  await user.click(await screen.findByRole("button", { name: "查看 sample" }));
+  await user.click(screen.getByRole("button", { name: "核验服务" }));
+  const dialog = await screen.findByRole("dialog");
+  await user.click(within(dialog).getByTitle("关闭"));
+  expect(screen.getByText("Appium · 健康")).toBeTruthy();
+  expect(screen.getByText(/· 异常/)).toBeTruthy();
+  api.health.mockResolvedValue({
+    ...nativeGuest,
+    launch: "later",
+    sshStatus: "ready",
+  });
+  await user.click(screen.getByRole("button", { name: "核验服务" }));
+  await screen.findByText(/实例已变化/);
+  expect(screen.queryByText("SSH 身份已确认")).toBeNull();
+  host.close();
 });

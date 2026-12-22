@@ -3,7 +3,7 @@
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use qemu_profile_core::{
-    Catalog, Dashboard, Document, Host, Machine, PRESETS, Preset, Request, checksum,
+    Catalog, CloneMode, Dashboard, Document, Host, Machine, PRESETS, Preset, Request, checksum,
 };
 use std::{fs::File, io::Write, path::PathBuf};
 use tauri_plugin_dialog::DialogExt;
@@ -73,6 +73,32 @@ async fn execute(id: String, request: Request) -> Response<()> {
 }
 
 #[tauri::command]
+async fn clone_vm(
+    id: String,
+    revision: String,
+    target: String,
+    mode: CloneMode,
+    template: Option<PathBuf>,
+    adapter: Option<PathBuf>,
+) -> Response<String> {
+    background(move |c| match template {
+        Some(path) => c.provision(&path, &id, adapter.as_deref(), Some(&revision)),
+        None => c.clone_disk(&id, &target, mode, Some(&revision)),
+    })
+    .await
+}
+
+#[tauri::command]
+async fn health(id: String) -> Response<Machine> {
+    background(move |c| c.health(&id)).await
+}
+
+#[tauri::command]
+async fn launch_plan(id: String) -> Response<qemu_profile_core::Plan> {
+    background(move |c| c.plan(&id)).await
+}
+
+#[tauri::command]
 async fn screen(id: String, launch: Option<String>) -> Response<String> {
     background(move |c| Ok(STANDARD.encode(c.screenshot(&id, launch.as_deref())?))).await
 }
@@ -128,6 +154,9 @@ fn main() {
             preview,
             save,
             execute,
+            clone_vm,
+            health,
+            launch_plan,
             screen,
             save_frame,
             hash_media,

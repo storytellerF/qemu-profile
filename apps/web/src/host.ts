@@ -1,5 +1,7 @@
 import type {
   Api,
+  CloneOptions,
+  ServiceState,
   Action,
   Config,
   Environment,
@@ -13,6 +15,8 @@ export const running = (m: Machine) =>
   ["ready", "running", "booting", "paused", "stopping"].includes(m.state);
 export const phases = {
   ready: "已就绪",
+  starting: "启动中",
+  installing: "安装中",
   running: "运行中",
   booting: "启动中",
   stopped: "已停止",
@@ -28,6 +32,17 @@ export const actions = {
   restart: "重启",
   install: "安装",
   quit: "强制退出",
+  recover: "恢复",
+};
+export const serviceText: Record<ServiceState, string> = {
+  disabled: "未启用",
+  starting: "启动中",
+  tcp: "仅 TCP 可达",
+  protocol: "已收到协议横幅",
+  ready: "健康",
+  unhealthy: "异常",
+  unreachable: "不可达",
+  unknown: "未探测",
 };
 export const osName = (os: string) =>
   ({
@@ -88,6 +103,8 @@ export type Editor = Readonly<{
 }>;
 type Modal =
   | { kind: "choose" }
+  | { kind: "clone"; machine: Machine; options: CloneOptions }
+  | { kind: "report"; title: string; text: string }
   | { kind: "editor"; value: Editor }
   | {
       kind: "confirm";
@@ -110,6 +127,12 @@ export type State = Readonly<{
   modal: Modal | null;
   working: string | null;
   jobs: Readonly<Record<string, string>>;
+  verified: Readonly<{
+    id: string;
+    launch: string;
+    at: number;
+    service: ServiceState;
+  }> | null;
   error: string | null;
   connectionError: string | null;
 }>;
@@ -127,6 +150,7 @@ const initial: State = {
   modal: null,
   working: null,
   jobs: {},
+  verified: null,
   error: null,
   connectionError: null,
 };
@@ -416,6 +440,106 @@ export class Library extends Store<State> {
       return null;
     });
   }
+  plan(m: Machine) {
+    return this.task("读取启动计划", async () => ({
+      kind: "report",
+      title: m.name + " · 启动计划",
+      text: JSON.stringify(await this.api.plan(m.id), null, 2),
+    }));
+  }
+  health(m: Machine) {
+    return this.task("核验服务", async () => {
+      this.patch({ verified: null });
+      const checked = await this.api.health(m.id);
+      const current = this.getSnapshot().report.machines.find(
+        (item) => item.id === m.id,
+      );
+      if (
+        !checked.launch ||
+        checked.launch !== m.launch ||
+        current?.launch !== m.launch
+      )
+        throw Error("实例已变化，请刷新后重试");
+      if (checked.sshStatus === "ready") {
+        this.patch({
+          verified: {
+            id: m.id,
+            launch: checked.launch,
+            at: this.scheduler.now(),
+            service: checked.serviceStatus ?? "unknown",
+          },
+        });
+      }
+      return {
+        kind: "report",
+        title: m.name + " · 服务检查",
+        text: [
+          "SSH · " +
+            (checked.sshStatus === "ready"
+              ? "主机密钥和用户认证通过"
+              : "未通过"),
+          "Appium · " + serviceText[checked.serviceStatus ?? "unknown"],
+          "QMP · " + (checked.qmpReady ? "已核验" : "未确认"),
+          "本次检查通过私有 SSH 连接访问客户机服务。",
+        ].join("\n"),
+      };
+    });
+  }
+  clone(m: Machine) {
+    this.patch({
+      modal: {
+        kind: "clone",
+        machine: m,
+        options: {
+          target: m.name + "-copy",
+          mode: "full",
+          template: null,
+          adapter: null,
+        },
+      },
+      error: null,
+    });
+  }
+  cloneOptions(options: Partial<CloneOptions>) {
+    const modal = this.getSnapshot().modal;
+    if (modal?.kind === "clone")
+      this.patch({
+        modal: { ...modal, options: { ...modal.options, ...options } },
+      });
+  }
+  cloneFile(kind: "template" | "adapter") {
+    return this.task("选择文件", async () => {
+      const path = await this.api.pick(kind);
+      if (path) this.cloneOptions({ [kind]: path });
+      return undefined;
+    });
+  }
+  async submitClone() {
+    const modal = this.getSnapshot().modal;
+    if (modal?.kind !== "clone" || this.getSnapshot().jobs[modal.machine.id])
+      return;
+    const { machine: m, options } = modal;
+    this.dismiss();
+    this.patch({ jobs: { ...this.getSnapshot().jobs, [m.id]: "克隆中" } });
+    try {
+      const id = await this.api.clone(m, options);
+      if (this.closed) return;
+      await this.refresh();
+      if (this.getSnapshot().selected === m.id) this.nav("library", id);
+      this.notify("克隆完成，请检查配置后启动");
+    } catch (e) {
+      if (!this.closed) this.patch({ error: m.name + " · " + String(e) });
+    } finally {
+      this.finish(m.id);
+    }
+  }
+  private finish(id: string) {
+    if (this.closed) return;
+    const jobs = { ...this.getSnapshot().jobs };
+    delete jobs[id];
+    this.patch({ jobs });
+    void this.refresh();
+  }
   confirm(machine: Machine, action: Action) {
     this.patch({
       modal: { kind: "confirm", machine, action, requirements: null },
@@ -450,12 +574,7 @@ export class Library extends Store<State> {
     } catch (e) {
       if (!this.closed) this.patch({ error: m.name + " · " + String(e) });
     } finally {
-      if (!this.closed) {
-        const jobs = { ...this.getSnapshot().jobs };
-        delete jobs[m.id];
-        this.patch({ jobs });
-        void this.refresh();
-      }
+      this.finish(m.id);
     }
   }
   async saveFrame(png: string) {

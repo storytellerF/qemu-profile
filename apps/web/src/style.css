@@ -134,6 +134,7 @@ aside {
   padding: 0 15px;
 }
 .brand {
+  white-space: nowrap;
   height: 84px;
   font-size: 18px;
   letter-spacing: -0.55px;
@@ -760,6 +761,18 @@ dd {
   gap: 18px;
   flex-wrap: wrap;
 }
+.verified {
+  border-top: 1px solid var(--border);
+  margin-top: 16px;
+  padding-top: 13px;
+  font-size: 12px;
+  color: var(--muted);
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.verified strong {
+  color: #202536;
+}
 .service {
   font-size: 12px;
   gap: 6px;
@@ -1141,4 +1154,21 @@ summary {
     animation: none !important;
     transition: none !important;
   }
+}
+
+.clone-dialog,
+.clone-dialog label {
+  display: grid;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.clone-dialog label {
+  gap: 6px;
+}
+.clone-dialog .btn {
+  justify-self: start;
+}
+.clone-dialog input,
+.clone-dialog select {
+  width: 100%;
 }

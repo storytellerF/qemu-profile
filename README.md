@@ -1,14 +1,18 @@
 # QEMU Profile
 
-在本机用桌面应用或命令行管理 QEMU 虚拟机。0.1 提供 Windows 和 Linux x86_64 构建入口，桌面使用 Tauri 2 和 React，配置、实例发现、磁盘模式和生命周期入口由 Rust 实现。
+在本机用桌面应用或命令行管理 QEMU 虚拟机。0.2.0 支持 Windows 和 Linux x86_64。CLI 与 Tauri 2 桌面共用 Rust 核心，原生管理通用磁盘虚拟机和已安装的普通 Windows、Ubuntu 工作机。
 
 ## 开始使用
 
-解压完整的便携包，保留两个可执行文件和同级的 `runtime/`。在 Windows 上打开 `qemu-profile-gui.exe`，或在终端运行 `qemu-profile ui`。命令示例假设已将解压目录加入 PATH。使用当前目录时，PowerShell 加 `.\` 前缀，Linux 加 `./` 前缀。源码构建见[开发指南](DEVELOPMENT.md)。
+核对同名 `.sha256` 后解压便携包。Windows 上打开 `qemu-profile-gui.exe`，或在终端运行 `qemu-profile ui`。示例假设程序目录已加入 PATH。使用当前目录时，PowerShell 加 `.\` 前缀，Linux 加 `./` 前缀。源码构建见[开发指南](DEVELOPMENT.md)。
+
+普通工作机内置验收和通用磁盘管理可脱离源码、插件和 `runtime/scripts` 运行。宿主无需安装 Python、uv、Bash、MSYS2、Node.js、Rust 或 Go，也不会调用宿主 PowerShell 脚本。完整包保留兼容目录，单独复制可执行文件时，使用 `ui` 需将两个程序放在一起。
 
 - Windows 桌面需要 WebView2，Linux 桌面需要 WebKitGTK 4.1。使用命令行时无需图形依赖。
+- Windows 上使用中文等非 ASCII 路径时，请选用支持 UTF-8 参数的 QEMU 和 qemu-img。部分构建按系统代码页读取参数，超出字符集的文件名会变成问号。CI 仅对临时测试副本启用 UTF-8，产品不会修改系统设置或外部程序。
 - 启动虚拟机需要可执行的 `qemu-system-x86_64` 与 `qemu-img`。原生磁盘模式要求 QEMU 支持本地 Unix 套接字和 PNG 截图。先运行 `qemu-profile doctor` 查看本机环境。后端列表代表编译选项，实际可用性还取决于宿主虚拟化设置。
-- 管理已有工作客户机或 Alpine 后端需要 Python 3.10+。建议用 Python 3.12 在独立环境执行 `python -m pip install -r runtime/scripts/requirements-guests.txt`，将 `QEMU_PROFILE_PYTHON` 设为该解释器的绝对路径。Alpine 还需要 Bash、gvproxy 和其他[后端依赖](runtime/README.md#前提条件)。Windows 可设置 `QEMU_BASH_BINARY` 指向 Git Bash。
+- 内置验收读取原 SSH 私钥和实例目录中的 `known_hosts`。`whpx-reset` 使用已准备的配方缓存，可用 `QEMU_PROFILE_WHPX_RUNTIME` 指向含 `runtime.json` 的目录。原生启动不会下载、构建或安装运行资源。
+- 自动安装、续装、macOS、VirGL、自定义工作机和 Alpine 启停需要兼容目录及 Python 3.10+。建议用 Python 3.12 独立环境执行 `python -m pip install -r runtime/scripts/requirements-guests.txt`，设置 `QEMU_PROFILE_PYTHON`。Alpine 还需要 Bash、gvproxy 和其他[后端依赖](runtime/README.md#前提条件)。Windows 可设置 `QEMU_BASH_BINARY` 指向 Git Bash。
 - 镜像、固件、密钥、QEMU 及平台运行库由使用者准备。安装时可能需要下载或构建配套运行时。开发指南列出验证方式和平台限制。
 
 ## 创建或接入虚拟机
@@ -30,7 +34,11 @@
 
 ## 查看与操作
 
-首页支持卡片、列表、搜索和状态筛选。图形客户机卡片可见时约每 8 秒刷新，详情页约每 1.6 秒刷新，可全屏、手动刷新或另存为新 PNG。抓图失败保留最近一帧并显示时间及错误。无图形设备的实例显示状态和服务。SSH 探测仅检查协议横幅，其他服务指示仅表示 TCP 可连接。
+首页支持卡片、列表、搜索和状态筛选。图形客户机卡片可见时约每 8 秒刷新，详情页约每 1.6 秒刷新，可全屏、手动刷新或另存为新 PNG。抓图失败保留最近一帧并显示时间及错误。
+
+- `state` 反映实例生命周期。`booting` 表示等待工作机验收，`ready` 表示本代启动验收通过。`qmpReady` 单独表示管理通道可用性。
+- `sshStatus` 和 `serviceStatus` 分别报告服务状态。普通刷新检查 SSH 横幅和本机转发。`health` 对工作机核验 SSH 主机密钥和用户身份，并经 SSH 检查客户机 Appium。未开启本机转发时，两处 Appium 结果可以不同。Docker API 通过 `/_ping` 检查健康状态。
+- `occupancy` 显示空闲、租用、专用或未知。占用时仍可观察。归属不明时拒绝修改。
 
 **容器后端** 在首页单独列出所有 Alpine Docker 配置。它们与工作虚拟机共用搜索和状态筛选，同时只能运行一个后端。选择后端可查看和复制本机 Docker API、SSH 地址，查看已关联配置的 Testcontainers 端口池与转发规则。自动发现的后端按默认端口探测，需导入原始 `.profile` 才能确认实际设置。关机或重启后端会中断依赖它的容器和测试。
 
@@ -51,7 +59,40 @@ qemu-profile preset show ubuntu --name test-vm
 qemu-profile install test-vm --requirements /path/to/requirements.json
 ```
 
-`preset show` 只打印草稿。将输出保存并填写必需字段、导入后再安装。运行 `qemu-profile --help` 查看所有入口。命令支持名称和稳定 ID，重名时用 ID。`show` 包含原始配置，仅在私有终端查看。正常关机会请求客户机退出；重启等待关机成功，不会自动强制退出。只有原生磁盘模式允许 `stop --force`，这可能丢失未保存的数据。旧工作机克隆、恢复和安装计划使用 `qemu-profile guest clone|recover|plan` 对应的子命令或[兼容脚本](runtime/README.md)。执行时请指定其中一个子命令。
+`preset show` 只打印草稿。填写必需字段并导入后再安装。已有工作机可直接导入原配置并保留安装回执。运行 `qemu-profile --help` 查看所有入口。命令支持名称和稳定 ID，重名时用 ID。`show`、`plan`、日志和截图可能含私有数据，仅在可信环境查看。
+
+```sh
+qemu-profile status work --json
+qemu-profile show work
+qemu-profile edit work /path/to/updated.json --if-revision REVISION --json
+qemu-profile plan work --json
+qemu-profile start work --json
+qemu-profile health work --json
+qemu-profile screenshot work -o screen.png --if-launch LAUNCH
+qemu-profile restart work --if-launch LAUNCH --json
+qemu-profile stop work --wait --if-launch NEW_LAUNCH --json
+```
+
+`REVISION`、`LAUNCH` 和 `NEW_LAUNCH` 需替换为当前返回值。`plan` 以全零代次预览参数。编辑要求实例已停止且未被占用。正常关机发送 ACPI 请求，`stop --wait` 和 `restart` 最多等待关机 60 秒，超时保留原实例。确认可以丢弃未保存的数据后，才使用 `stop work --force --if-launch LAUNCH`。旧代次请求不会作用于新启动的实例。
+
+对已确认退出的记录使用 `recover work --if-launch LAUNCH`。无运行代次的遗留状态可执行 `recover work`。归属或任务结果不明时保留现场。更改运行要求、续装和旧任务恢复使用显式 `guest` 入口。原生操作失败会直接报错。详见[迁移清单与恢复说明](docs/migration.md)。
+
+原生命令成功返回 0，操作失败返回 1，参数错误返回 2。使用 `--json` 时控制命令把成功结果写到标准输出，错误对象写到标准错误并包含 `ok`、`code` 和 `error`。`screenshot -o -` 直接输出 PNG。`guest` 与 `mcp` 保持各自协议。查询成功后仍应检查返回的运行、服务和占用状态。
+
+自动化可按 `code` 区分 `launch_changed`、`revision_changed`、`operation_in_progress`、`lease_retained`、`scope_denied`、`port_unavailable` 和 `shutdown_pending`。参数错误使用 `invalid_arguments`，其他操作失败使用 `operation_failed`。遇到代次变化或未完成关机时先重新查询，勿自动强退。
+
+## 克隆
+
+```sh
+qemu-profile clone demo independent
+qemu-profile clone demo linked --linked
+qemu-profile clone /path/to/template new-ubuntu --template
+qemu-profile clone /path/to/template new-windows --template --specialize /path/to/adapter.exe
+```
+
+通用磁盘要求源实例已停止。默认完整复制会合并底盘内容。`--linked` 复制当前增量，仅共享原底盘，须保持底盘路径和内容稳定。通用盘内的账号、主机名和软件标识由操作者负责重新初始化。
+
+工作机从经审查、清除原身份的只读模板创建。先导入使用新名称、新状态目录、独立端口及匹配 Ed25519 密钥对的目标配置。Ubuntu 内置生成 cloud-init 介质。Windows 须额外指定可信离线适配器。旧 Python 适配器使用 `guest clone`。首次启动通过验收后才写入 `installed.json`。桌面入口位于已停止的通用磁盘详情页，或尚未创建磁盘的工作机目标详情页。
 
 ## 迁移与数据位置
 
@@ -67,7 +108,7 @@ qemu-profile install test-vm --requirements /path/to/requirements.json
 
 旧工作机及默认 Alpine 后端会自动发现。注册表不含完整安装配置，因此首次显示为只读。导入原配置后关联同一个状态目录，原有租约、专用范围、安装回执及启动代次继续生效。自定义 Alpine 后端需导入对应的 `.profile`。避免移动、复用其他实例的状态目录或直接删除锁。出现待恢复时先查阅[恢复指南](runtime/docs/work-guests.md#持锁进程退出后)。早期使用前台监督进程的工作机须用原监督进程完成停机。
 
-已启动的虚拟机可以独立于窗口运行。安装、启动验收和重启尚未结束时请保持调用程序运行。第一版使用本地 IPC，不开放 Web 管理端口，不提供远程输入或常驻管理服务。
+已启动的虚拟机可以独立于窗口运行。安装、启动验收和重启尚未结束时请保持调用程序运行。管理应用使用本地 IPC，不开放 Web 管理端口，不提供远程输入或常驻管理服务。
 
 ## 只读 MCP
 

@@ -116,6 +116,14 @@ pub(crate) fn identifier(path: &Path) -> String {
     digest(text)[..24].into()
 }
 
+pub(crate) fn registry_home(path: &Path) -> Result<PathBuf> {
+    ensure!(path.is_absolute(), "Expected absolute registry directory");
+    resolve(
+        path.to_str().context("Invalid registry directory")?,
+        Path::new(""),
+    )
+}
+
 // Match normcase(realpath(state_dir)) for legacy records, even before installation.
 pub(crate) fn resolve(path: &str, base: &Path) -> Result<PathBuf> {
     ensure!(
@@ -247,6 +255,14 @@ impl Document {
         let d = &mut self.data;
         ensure!(d.is_object(), "Expected a configuration object");
         if self.engine != Engine::Alpine {
+            for name in ["qemu", "qemu_img"] {
+                if let Some(v) = d.get_mut(name) {
+                    let program = v.as_str().context("Expected executable name")?;
+                    if Path::new(program).components().count() > 1 {
+                        *v = json!(resolve(program, base)?);
+                    }
+                }
+            }
             for key in [
                 "/state_dir",
                 "/base_image",
@@ -381,7 +397,8 @@ impl Catalog {
                     .with_context(|| format!("Invalid {k}"))
             };
             p.os = "alpine".into();
-            p.home = self.alpine.join("vms").join(&name);
+            // Explicit catalogs can carry a Windows short path, unlike Catalog::open.
+            p.home = registry_home(&self.alpine)?.join("vms").join(&name);
             p.cpus = n("VM_CPUS", 1024)?;
             p.memory = n("VM_MEMORY", 1048576)?;
             p.ssh = Some(n("SSH_PORT", 65535)? as u16);
@@ -477,6 +494,18 @@ impl Catalog {
                     matches!(field(d, "format")?, "qcow2" | "raw"),
                     "Expected qcow2 or raw"
                 );
+                if d.get("mac_address").is_some() {
+                    let mac = field(d, "mac_address")?;
+                    ensure!(
+                        mac.len() == 17
+                            && mac
+                                .split(':')
+                                .all(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                            && u8::from_str_radix(&mac[..2], 16)? & 1 == 0
+                            && mac != "00:00:00:00:00:00",
+                        "Expected a nonzero unicast MAC address"
+                    );
+                }
                 p.home = self.root.join("disks").join(&name);
                 p.accelerator = Some(field(d, "accelerator")?.into());
                 for key in ["disk_image", "installer_iso"] {

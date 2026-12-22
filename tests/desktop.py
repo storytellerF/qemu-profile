@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import socket
+import shutil
+import native
 import subprocess
 import tempfile
 import time
@@ -32,16 +34,30 @@ def browser_endpoint(process, port):
     raise TimeoutError('Local test WebView2 not available')
 
 
-def main(binary, output):
+def main(binary, output, standalone):
     gui = binary / 'qemu-profile-gui.exe'
     cli = binary / 'qemu-profile.exe'
-    with tempfile.TemporaryDirectory(prefix='qp-') as base:
-        root = Path(base)
+    with tempfile.TemporaryDirectory(prefix='qp2-') as base:
+        root = Path(base).resolve()
         env = dict(os.environ, QEMU_PROFILE_HOME=str(root / 'lib'),
                    QEMU_GUESTS_REGISTRY_DIR=str(root / 'reg'), QEMU_ALPINE_BASE_DIR=str(root / 'alpine'),
                    WEBVIEW2_USER_DATA_FOLDER=str(root / 'webview'))
+        if standalone:
+            binary = root / 'standalone'
+            binary.mkdir()
+            cli, gui = (Path(shutil.copy2(program, binary)) for program in (cli, gui))
+            env = native.isolated(root, native.tools(root))
+            # WebView2 resolves its OS runtime through the Windows user profile.
+            # Isolate the data store and every VM path independently.
+            env['USERPROFILE'] = os.environ['USERPROFILE']
+            env['WEBVIEW2_USER_DATA_FOLDER'] = str(root / 'webview')
+        env['QEMU_PROFILE_JOB_LIFETIME'] = 'inherit'
+
         def run(*args):
             return subprocess.check_output([cli, *args], env=env, cwd=base, timeout=30)
+        if standalone:
+            doctor = json.loads(run('doctor', '--json'))
+            assert not any(doctor[k] for k in ('python', 'bash', 'runtime'))
         for preset, name in [('windows', 'windows-dev'), ('ubuntu', 'ubuntu-server'), ('macos-kvm', 'macos-lab')]:
             run('create', '--preset', preset, '--name', name)
         with socket.socket() as sock:
@@ -132,6 +148,11 @@ def main(binary, output):
                 click('强制退出')
                 click('确认强制退出')
                 expect(page.get_by_text('已停止', exact=True)).to_be_visible()
+                click('克隆')
+                expect(page.get_by_label('新虚拟机名称')).to_have_value('smoke-copy')
+                click('确认克隆')
+                expect(page.get_by_role('heading', name='smoke-copy')).to_be_visible(timeout=20000)
+                assert json.loads(run('status', 'smoke-copy'))['diskPresent']
                 # Use the OS picker owned by this test process. No system-wide input.
                 source = root / 'source.json'
                 source.write_text(json.dumps({'name': 'imported', 'os': 'ubuntu', 'ssh_port': 25432,
@@ -154,9 +175,75 @@ def main(binary, output):
                 click('保存配置')
                 expect(page.get_by_role('heading', name='imported')).to_be_visible()
                 assert not (root / 'fixture').exists()
+                # Keep the fixture synthetic. Real operating system readiness
+                # is a separate test and requires an approved template.
+                home, _ = native.fixture(root, 'work', cli)
+                run('import', 'work.json')
+                click('返回虚拟机')
+                page.get_by_role('searchbox').fill('work')
+                click('刷新状态')
+                click('work')
+                expect(page.get_by_text('Rust 原生', exact=True)).to_be_visible()
+                expect(page.get_by_text('无活动租约', exact=True)).to_be_visible()
+                click('启动计划')
+                expect(page.get_by_role('dialog')).to_contain_text('-qmp')
+                page.get_by_role('dialog').get_by_title('关闭').click()
+                click('启动')
+                click('确认启动')
+                img = page.get_by_alt_text('work 当前画面')
+                expect(img).to_be_visible(timeout=25000)
+                expect(page.get_by_role('button', name='核验服务')).to_be_enabled(timeout=10000)
+                page.get_by_title('刷新画面').click()
+                expect(stamp).not_to_have_text(stamp.inner_text(), timeout=8000)
+                snap('native-work')
+                page.get_by_title('全屏', exact=True).click()
+                expect(page.locator(':fullscreen')).to_have_count(1)
+                page.get_by_title('全屏', exact=True).click()
+                expect(page.locator(':fullscreen')).to_have_count(0)
+                page.get_by_title('保存截图').click()
+                picker = app.window(class_name='#32770')
+                picker.wait('visible', timeout=8)
+                edit = picker.child_window(class_name='Edit', control_id=1001)
+                edit.wait('visible enabled', timeout=6)
+                saved = root / 'exported.png'
+                edit.set_edit_text(str(saved))
+                picker.child_window(control_id=1, class_name='Button').post_message(win32defines.BM_CLICK)
+                picker.wait_not('visible', timeout=8)
+                for _ in range(50):
+                    if saved.exists() and saved.stat().st_size:
+                        break
+                    time.sleep(.1)
+                assert saved.read_bytes().startswith(native.PNG)
+                click('强制退出')
+                expect(page.get_by_role('dialog')).to_contain_text('未保存的更改可能丢失')
+                snap('native-confirm')
+                click('取消')
+                click('核验服务')
+                expect(page.get_by_text('Missing pinned SSH host key', exact=False)).to_be_visible()
+                snap('native-error')
+                live = json.loads(run('status', 'work'))
+                assert live['state'] == 'ready'
+                native.crash(home, live['launch'])
+                click('刷新状态')
+                expect(page.get_by_text('待恢复', exact=True)).to_be_visible()
+                snap('native-recover')
+                click('恢复')
+                click('确认恢复')
+                expect(page.get_by_text('已停止', exact=True)).to_be_visible()
+                click('启动')
+                click('确认启动')
+                expect(img).to_be_visible(timeout=25000)
+                expect(page.get_by_role('button', name='关机', exact=True)).to_be_enabled(timeout=15000)
+                new = json.loads(run('status', 'work'))
+                assert new['launch'] != live['launch']
                 assert not errors, errors
-                print('PASS: WebView2 + Tauri IPC + QEMU screen')
                 browser.close()
+                app.top_window().post_message(win32defines.WM_CLOSE)
+                process.wait(timeout=12)
+                again = json.loads(run('status', 'work'))
+                assert again['state'] == 'ready' and again['launch'] == new['launch']
+                assert run('screenshot', 'work', '-o', '-').startswith(native.PNG)
+                print('PASS: Tauri lifecycle, clone, PNG export, fullscreen, service errors, recovery and GUI exit')
             except BaseException:
                 if 'page' in locals() and not page.is_closed():
                     print(page.locator('body').inner_text()[-1100:])
@@ -170,13 +257,14 @@ def main(binary, output):
                 process.wait(timeout=10)
                 psutil.wait_procs([p for p in subprocesses if p.is_running() and p.name().lower() == 'msedgewebview2.exe'], timeout=10)
                 for item in json.loads(run('list', '--json'))['machines']:
-                    if item['name'] == 'smoke' and item['launch']:
-                        run('stop', 'smoke', '--if-launch', item['launch'], '--force')
+                    if item['name'] in ('work', 'smoke') and item['launch'] and item['pid']:
+                        run('stop', item['name'], '--if-launch', item['launch'], '--force')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin', type=Path, default=Path('target/release'))
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--standalone', action='store_true')
     options = parser.parse_args()
-    main(options.bin.resolve(), options.output)
+    main(options.bin.resolve(), options.output, options.standalone)
