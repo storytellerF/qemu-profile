@@ -3,6 +3,6 @@
   "private": true,
   "type": "module",
   "scripts": {"build": "node build.mjs", "test": "node --test *.test.mjs"},
-  "dependencies": {"@modelcontextprotocol/ext-apps": "2.0.3"},
+  "dependencies": {"@modelcontextprotocol/ext-apps": "2.2.0"},
   "devDependencies": {"esbuild": "0.28.2"}
 }
