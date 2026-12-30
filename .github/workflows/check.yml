@@ -2,6 +2,11 @@ name: Check
 
 on:
   workflow_call:
+    inputs:
+      run-tests:
+        description: Run the CI checks and exercise the packaged programs
+        type: boolean
+        required: true
 
 permissions:
   contents: read
@@ -20,25 +25,39 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: package-lock.json
+          package-manager-cache: false
+      - name: Locate npm downloads
+        id: npm-dir
+        shell: bash
+        run: echo "path=$(npm config get cache)" >> "$GITHUB_OUTPUT"
+      - name: Restore npm downloads
+        id: npm-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.npm-dir.outputs.path }}
+          key: npm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - if: inputs.run-tests
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           cache-dependency-glob: |
             tests/compatibility.py
             runtime/scripts/status-server.py
-      - name: Linux desktop and virtual machine dependencies
+      - name: Linux desktop build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf qemu-utils qemu-system-x86 openssh-client
-          sudo apt-get install -y xvfb xauth dbus-x11 openbox python3-xlib fonts-noto-cjk python3-pyatspi python3-pil at-spi2-core
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf
+      - name: Linux test dependencies
+        if: inputs.run-tests && runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y qemu-utils qemu-system-x86 openssh-client xvfb xauth dbus-x11 openbox python3-xlib fonts-noto-cjk python3-pyatspi python3-pil at-spi2-core
       - name: Windows TCG and image tools
-        if: runner.os == 'Windows'
+        if: inputs.run-tests && runner.os == 'Windows'
         shell: pwsh
         run: |
           choco install qemu --no-progress -y
@@ -67,19 +86,25 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin
-      - run: rustup component add rustfmt clippy
+      - if: inputs.run-tests
+        run: rustup component add rustfmt clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: qemu-profile-${{ runner.os }}-${{ runner.arch }}
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - run: cargo fmt --check
+      - if: inputs.run-tests
+        run: cargo fmt --check
       - run: npm ci
-      - run: npm test
+      - if: inputs.run-tests
+        run: npm test
       - run: npm run build
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      - if: inputs.run-tests
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - if: inputs.run-tests
+        run: cargo test --locked --workspace
       - name: Exercise independent TCG guests
+        if: inputs.run-tests
         env:
           QEMU_PROFILE_JOB_LIFETIME: inherit
         run: cargo test --locked --test catalog -- --ignored
@@ -97,15 +122,17 @@ jobs:
       - run: npm run bundle
       - run: python scripts/package.py
       - name: Exercise the extracted release with only QEMU on PATH
+        if: inputs.run-tests
         run: python tests/native.py --archive artifacts --shutdown-timeout
       - name: Verify the Linux desktop in an isolated display
-        if: runner.os == 'Linux'
+        if: inputs.run-tests && runner.os == 'Linux'
         run: |
           dbus-run-session -- xvfb-run -a -s "-screen 0 1400x1000x24" sh -c '
             openbox >/dev/null 2>&1 &
             /usr/bin/python3 tests/linux_desktop.py --archive artifacts
           '
       - name: Verify launcher compatibility and stdio transport
+        if: inputs.run-tests
         env:
           QEMU_PROFILE_JOB_LIFETIME: inherit
         run: uv run --script tests/compatibility.py --bin target/release
@@ -117,8 +144,15 @@ jobs:
             artifacts/*.zip.sha256
           compression-level: 0
           if-no-files-found: error
+      - name: Save npm downloads
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.npm-dir.outputs.path }}
+          key: ${{ steps.npm-cache.outputs.cache-primary-key }}
 
   compatibility:
+    if: inputs.run-tests
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -130,24 +164,26 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: runtime/ui/package-lock.json
+          package-manager-cache: false
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-          cache: pip
-          cache-dependency-path: runtime/scripts/requirements-guests.txt
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           cache-dependency-glob: |
             runtime/tests/test-status.py
             runtime/tests/test-status-panel.py
-      - name: Cache Playwright Chromium
-        uses: actions/cache@v6
+      - name: Restore compatibility dependencies
+        id: runtime-cache
+        uses: actions/cache/restore@v6
         with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('runtime/tests/test-status-panel.py') }}
+          path: |
+            ~/.npm
+            ~/.cache/pip
+            ~/.cache/ms-playwright
+          key: runtime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('runtime/ui/package-lock.json', 'runtime/scripts/requirements-guests.txt', 'runtime/tests/test-status-panel.py') }}
       - run: npm ci --prefix ui
       - run: npm run build --prefix ui
       - run: git diff --exit-code -- templates/status-panel.html
@@ -174,8 +210,18 @@ jobs:
           export GVPROXY_BINARY
           python tests/test-gvproxy-lifecycle.py
           python tests/test-vm-lifecycle.py
+      - name: Save compatibility dependencies
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.runtime-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.npm
+            ~/.cache/pip
+            ~/.cache/ms-playwright
+          key: ${{ steps.runtime-cache.outputs.cache-primary-key }}
 
   docker-proxy:
+    if: inputs.run-tests
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -184,7 +230,22 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: runtime/scripts/docker-proxy/go.mod
-          cache: true
-          cache-dependency-path: runtime/scripts/docker-proxy/go.sum
+          cache: false
+      - name: Restore Go modules and build outputs
+        id: go-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ hashFiles('runtime/scripts/docker-proxy/go.mod', 'runtime/scripts/docker-proxy/go.sum') }}
       - run: go test -race ./...
         working-directory: runtime/scripts/docker-proxy
+      - name: Save Go modules and build outputs
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}

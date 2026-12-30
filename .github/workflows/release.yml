@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    uses: ./.github/workflows/check.yml
+    with:
+      run-tests: false
+
+  publish:
+    name: Attach verified packages to the release
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: qemu-profile-*
+          merge-multiple: true
+          path: artifacts
+      - name: Verify both archives and upload the original files
+        working-directory: artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=()
+          for os in linux windows; do
+            archives=(qemu-profile-*-"$os"-x86_64.zip)
+            if (( ${#archives[@]} != 1 )); then
+              echo "::error::Expected one $os package"
+              exit 1
+            fi
+            zip=${archives[0]}
+            digest=$(sha256sum "$zip" | cut -d' ' -f1)
+            if [[ $(tr -d '\r' < "$zip.sha256") != "$digest  $zip" ]]; then
+              echo "::error::Checksum mismatch for $zip"
+              exit 1
+            fi
+            files+=("$zip" "$zip.sha256")
+          done
+
+          # A retry can finish a partial upload without replacing existing assets.
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --jq '.[] | [.name, .digest] | @tsv')
+          pending=()
+          for file in "${files[@]}"; do
+            digest=$(sha256sum "$file" | cut -d' ' -f1)
+            if ! grep -Fxq "$file"$'\t'"sha256:$digest" <<< "$existing"; then
+              pending+=("$file")
+            fi
+          done
+          if (( ${#pending[@]} )); then
+            gh release upload --repo "$GITHUB_REPOSITORY" -- "$RELEASE_TAG" "${pending[@]}"
+          fi
